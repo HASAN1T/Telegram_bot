@@ -3,17 +3,17 @@ import re
 import asyncio
 import tempfile
 import mimetypes
-from yt_dlp.networking.impersonate import ImpersonateTarget
+import traceback
+
 from pathlib import Path
 from urllib.parse import urlparse, urljoin
 from ipaddress import ip_address
-import requests
-from urllib.parse import urlparse
 
 import requests
 import yt_dlp
 
 from dotenv import load_dotenv
+from yt_dlp.networking.impersonate import ImpersonateTarget
 from playwright.async_api import async_playwright
 
 from telegram import (
@@ -21,6 +21,7 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
 )
+
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -30,21 +31,32 @@ from telegram.ext import (
     filters,
 )
 
+
+# --------------------------------------------------
+# Environment
+# --------------------------------------------------
+
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-BOT_MODE = os.getenv("BOT_MODE", "polling")
+RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip()
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "telegram-webhook").strip()
+
+PORT = int(os.getenv("PORT", "10000"))
 
 MAX_FILE_SIZE = 45 * 1024 * 1024
-DOWNLOAD_DIR = Path(tempfile.gettempdir()) / "media_bot"
 
+DOWNLOAD_DIR = Path(tempfile.gettempdir()) / "media_bot"
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
 
 # --------------------------------------------------
 # URL validation
 # --------------------------------------------------
 
 def valid_url(url):
+
     try:
         parsed = urlparse(url)
 
@@ -56,13 +68,15 @@ def valid_url(url):
 
         host = parsed.hostname.lower()
 
-        if host in ("localhost",):
+        if host == "localhost":
             return False
 
         try:
             ip = ip_address(host)
+
             if not ip.is_global:
                 return False
+
         except ValueError:
             pass
 
@@ -76,7 +90,11 @@ def valid_url(url):
 # yt-dlp options
 # --------------------------------------------------
 
-def get_ydl_options(download=False, audio=False):
+def get_ydl_options(
+    download=False,
+    audio=False,
+    output_dir=None
+):
 
     options = {
         "quiet": True,
@@ -87,16 +105,21 @@ def get_ydl_options(download=False, audio=False):
     }
 
     if not download:
+
         options["skip_download"] = True
 
     else:
+
+        folder = output_dir or DOWNLOAD_DIR
+
         options["outtmpl"] = str(
-            DOWNLOAD_DIR / "%(title).100s_%(id)s.%(ext)s"
+            folder / "%(title).100s_%(id)s.%(ext)s"
         )
 
         options["max_filesize"] = MAX_FILE_SIZE
 
         if audio:
+
             options["format"] = "bestaudio/best"
 
             options["postprocessors"] = [{
@@ -106,6 +129,7 @@ def get_ydl_options(download=False, audio=False):
             }]
 
         else:
+
             options["format"] = (
                 "best[ext=mp4]/bestvideo+bestaudio/best"
             )
@@ -130,7 +154,7 @@ def analyze_media(url):
         if not info:
             raise ValueError("تعذر استخراج معلومات الرابط")
 
-        formats = info.get("formats", [])
+        formats = info.get("formats") or [info]
 
         has_audio = any(
             f.get("acodec") not in (None, "none")
@@ -156,32 +180,51 @@ def analyze_media(url):
 
 def download_media(url, media_type):
 
-    options = get_ydl_options(
-        download=True,
-        audio=(media_type == "audio"),
+    # مجلد مستقل لكل عملية تنزيل
+    job_dir = Path(
+        tempfile.mkdtemp(
+            prefix="job_",
+            dir=DOWNLOAD_DIR
+        )
     )
 
-    with yt_dlp.YoutubeDL(options) as ydl:
+    try:
 
-        info = ydl.extract_info(url, download=True)
+        options = get_ydl_options(
+            download=True,
+            audio=(media_type == "audio"),
+            output_dir=job_dir,
+        )
 
-        if not info:
-            raise ValueError("فشل التنزيل")
+        with yt_dlp.YoutubeDL(options) as ydl:
 
-        candidates = []
+            info = ydl.extract_info(url, download=True)
 
-        for item in DOWNLOAD_DIR.iterdir():
-            if item.is_file():
-                if media_type == "audio":
-                    if item.suffix.lower() == ".mp3":
-                        candidates.append(item)
-                else:
-                    if item.suffix.lower() in (
-                        ".mp4", ".mkv", ".webm", ".mov"
-                    ):
-                        candidates.append(item)
+            if not info:
+                raise ValueError("فشل التنزيل")
+
+        if media_type == "audio":
+
+            extensions = (".mp3",)
+
+        else:
+
+            extensions = (
+                ".mp4",
+                ".mkv",
+                ".webm",
+                ".mov",
+            )
+
+        candidates = [
+            item
+            for item in job_dir.iterdir()
+            if item.is_file()
+            and item.suffix.lower() in extensions
+        ]
 
         if not candidates:
+
             raise FileNotFoundError(
                 "لم يتم العثور على الملف الناتج"
             )
@@ -192,10 +235,22 @@ def download_media(url, media_type):
         )
 
         if latest.stat().st_size > MAX_FILE_SIZE:
-            latest.unlink(missing_ok=True)
-            raise ValueError("حجم الملف أكبر من الحد المسموح")
+
+            raise ValueError(
+                "حجم الملف أكبر من الحد المسموح"
+            )
 
         return str(latest)
+
+    except Exception:
+
+        for item in job_dir.iterdir():
+            if item.is_file():
+                item.unlink(missing_ok=True)
+
+        job_dir.rmdir()
+
+        raise
 
 
 # --------------------------------------------------
@@ -204,59 +259,88 @@ def download_media(url, media_type):
 
 def download_direct(url):
 
+    if not valid_url(url):
+        raise ValueError("الرابط غير صالح")
+
     response = requests.get(
         url,
         timeout=30,
         stream=True,
-        headers={"User-Agent": "Mozilla/5.0"},
+        headers={
+            "User-Agent": "Mozilla/5.0"
+        },
         allow_redirects=True,
     )
 
-    response.raise_for_status()
-
-    content_type = response.headers.get(
-        "Content-Type", ""
-    ).lower()
-
-    if not (
-        content_type.startswith("http://", "https://")
-        or "application/pdf" in content_type
-    ):
-        response.close()
-        raise ValueError("الرابط ليس صورة أو PDF مباشراً")
-
-    suffix = mimetypes.guess_extension(
-        content_type.split(";")[0]
-    ) or ".bin"
-
-    path = DOWNLOAD_DIR / (
-        next(tempfile._get_candidate_names()) + suffix
-    )
-
-    size = 0
-
     try:
-        with open(path, "wb") as file:
 
-            for chunk in response.iter_content(1024 * 64):
+        response.raise_for_status()
 
-                if not chunk:
-                    continue
+        # التحقق من الرابط النهائي بعد التحويل
+        if not valid_url(response.url):
+            raise ValueError("وجهة التحويل غير صالحة")
 
-                size += len(chunk)
+        content_type = response.headers.get(
+            "Content-Type", ""
+        ).lower().split(";")[0].strip()
 
-                if size > MAX_FILE_SIZE:
-                    raise ValueError("الملف أكبر من الحد المسموح")
+        if not (
+            content_type.startswith("image/")
+            or content_type == "application/pdf"
+        ):
 
-                file.write(chunk)
+            raise ValueError(
+                "الرابط ليس صورة أو PDF مباشراً"
+            )
 
-        return str(path)
+        suffix = mimetypes.guess_extension(
+            content_type
+        ) or ".bin"
 
-    except Exception:
-        path.unlink(missing_ok=True)
-        raise
+        if suffix == ".jpe":
+            suffix = ".jpg"
+
+        fd, filename = tempfile.mkstemp(
+            suffix=suffix,
+            dir=DOWNLOAD_DIR
+        )
+
+        os.close(fd)
+
+        path = Path(filename)
+
+        size = 0
+
+        try:
+
+            with open(path, "wb") as file:
+
+                for chunk in response.iter_content(
+                    chunk_size=1024 * 64
+                ):
+
+                    if not chunk:
+                        continue
+
+                    size += len(chunk)
+
+                    if size > MAX_FILE_SIZE:
+
+                        raise ValueError(
+                            "الملف أكبر من الحد المسموح"
+                        )
+
+                    file.write(chunk)
+
+            return str(path)
+
+        except Exception:
+
+            path.unlink(missing_ok=True)
+            raise
 
     finally:
+
         response.close()
 
 
@@ -278,6 +362,7 @@ async def extract_media_from_page(url):
         page = await browser.new_page()
 
         try:
+
             await page.goto(
                 url,
                 wait_until="domcontentloaded",
@@ -288,8 +373,10 @@ async def extract_media_from_page(url):
 
             data = await page.evaluate("""
                 () => {
+
                     const images = [...document.images].map(img => ({
                         src: img.currentSrc || img.src,
+
                         lazy: img.dataset.src ||
                               img.dataset.lazySrc ||
                               img.dataset.original
@@ -301,6 +388,7 @@ async def extract_media_from_page(url):
                     return {
                         images,
                         links,
+
                         og: document.querySelector(
                             'meta[property="og:image"]'
                         )?.content,
@@ -312,33 +400,55 @@ async def extract_media_from_page(url):
 
             for item in data["images"]:
 
-                for value in (item["src"], item["lazy"]):
+                for value in (
+                    item["src"],
+                    item["lazy"]
+                ):
 
                     if value:
+
                         full = urljoin(base, value)
 
-                        if urlparse(full).scheme in ("http//", "https//"):
+                        if valid_url(full):
                             images.append(full)
 
             if data.get("og"):
-                images.append(urljoin(base, data["og"]))
+
+                full = urljoin(
+                    base,
+                    data["og"]
+                )
+
+                if valid_url(full):
+                    images.append(full)
 
             for link in data["links"]:
 
-                if link.lower().split("?")[0].endswith(".pdf"):
+                if (
+                    urlparse(link).path.lower().endswith(".pdf")
+                    and valid_url(link)
+                ):
+
                     pdfs.append(link)
 
         finally:
+
             await browser.close()
 
-    return list(dict.fromkeys(images)), list(dict.fromkeys(pdfs))
+    return (
+        list(dict.fromkeys(images)),
+        list(dict.fromkeys(pdfs))
+    )
 
 
 # --------------------------------------------------
 # Telegram start
 # --------------------------------------------------
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def start(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
 
     await update.message.reply_text(
         "مرحباً بك في بوت تنزيل الوسائط.\n\n"
@@ -347,7 +457,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # --------------------------------------------------
-# Receive URL
+# Direct image detection
 # --------------------------------------------------
 
 IMAGE_EXTENSIONS = (
@@ -355,9 +465,12 @@ IMAGE_EXTENSIONS = (
     ".jpeg",
     ".png",
     ".webp",
-    ".gif"
+    ".gif",
 )
+
+
 def is_direct_image_url(url: str) -> bool:
+
     path = urlparse(url.lower()).path
 
     return any(
@@ -366,47 +479,61 @@ def is_direct_image_url(url: str) -> bool:
     )
 
 
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    
+# --------------------------------------------------
+# Receive URL
+# --------------------------------------------------
+
+async def handle_message(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+
+    if not update.message or not update.message.text:
+        return
+
     url = update.message.text.strip()
 
     if not valid_url(url):
-        await update.message.reply_text("الرابط غير صالح.")
+
+        await update.message.reply_text(
+            "الرابط غير صالح."
+        )
+
         return
 
-    await update.message.reply_text("جارٍ تحليل الرابط...")
+    await update.message.reply_text(
+        "جارٍ تحليل الرابط..."
+    )
 
     # الحالة 1: صورة مباشرة
     if is_direct_image_url(url):
 
-        await update.message.reply_text("جارٍ تنزيل الصورة...")
+        await update.message.reply_text(
+            "جارٍ تنزيل الصورة..."
+        )
 
         try:
-            resp = await asyncio.to_thread(
-                requests.get,
-                url,
-                timeout=20
+
+            path = await asyncio.to_thread(
+                download_direct,
+                url
             )
 
-            resp.raise_for_status()
+            await send_file(update, path)
 
-            if len(resp.content) > MAX_FILE_SIZE:
-                await update.message.reply_text(
-                    "الصورة كبيرة جداً."
-                )
-                return
-
-            await update.message.reply_photo(
-                photo=resp.content
-            )
             return
 
         except Exception as error:
-            print("Image download error:", error)
+
+            print(
+                "Image download error:",
+                repr(error)
+            )
 
             await update.message.reply_text(
                 f"فشل تنزيل الصورة: {str(error)[:500]}"
             )
+
             return
 
     # الحالة 2: تحليل الفيديو والصوت
@@ -417,43 +544,60 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             url
         )
 
-        keyboard = InlineKeyboardMarkup([
+        context.user_data["url"] = url
 
-            [
+        buttons = []
+
+        media_buttons = []
+
+        if info["has_audio"]:
+
+            media_buttons.append(
                 InlineKeyboardButton(
                     "تنزيل الصوت MP3",
                     callback_data="audio"
-                ),
+                )
+            )
+
+        if info["has_video"]:
+
+            media_buttons.append(
                 InlineKeyboardButton(
                     "تنزيل الفيديو",
                     callback_data="video"
-                ),
-            ],
-
-            [
-                InlineKeyboardButton(
-                    "استخراج الصور وPDF",
-                    callback_data="page"
                 )
-            ]
+            )
 
+        if media_buttons:
+            buttons.append(media_buttons)
+
+        buttons.append([
+            InlineKeyboardButton(
+                "استخراج الصور وPDF",
+                callback_data="page"
+            )
         ])
 
-        context.user_data["url"] = url
+        keyboard = InlineKeyboardMarkup(buttons)
 
         await update.message.reply_text(
+
             f"العنوان: {info['title']}\n\n"
-            f"الصوت: {'متوفر' if info['has_audio'] else 'غير متوفر'}\n"
-            f"الفيديو: {'متوفر' if info['has_video'] else 'غير متوفر'}",
+
+            f"الصوت: "
+            f"{'متوفر' if info['has_audio'] else 'غير متوفر'}\n"
+
+            f"الفيديو: "
+            f"{'متوفر' if info['has_video'] else 'غير متوفر'}",
+
             reply_markup=keyboard,
         )
 
     except Exception as error:
 
         print("========= ERROR ==========")
-        import traceback
         traceback.print_exc()
-        print("============================")
+        print("==========================")
 
         await update.message.reply_text(
             f"فشل تحليل الرابط:\n{str(error)[:700]}"
@@ -461,6 +605,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         # محاولة التنزيل المباشر عند فشل التحليل
         try:
+
             path = await asyncio.to_thread(
                 download_direct,
                 url
@@ -469,11 +614,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await send_file(update, path)
 
         except Exception as direct_error:
-            print("Direct fallback error:", direct_error)
+
+            print(
+                "Direct fallback error:",
+                repr(direct_error)
+            )
 
             await update.message.reply_text(
                 "لم أتمكن من استخراج وسائط من هذا الرابط."
             )
+
 
 # --------------------------------------------------
 # Send file
@@ -481,36 +631,61 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def send_file(update, path):
 
+    path = Path(path)
+
     try:
 
         with open(path, "rb") as file:
 
-            if path.lower().endswith(".mp3"):
+            suffix = path.suffix.lower()
+
+            if suffix == ".mp3":
+
                 await update.effective_message.reply_audio(
                     audio=file
                 )
 
-            elif path.lower().endswith(
-                (".mp4", ".mkv", ".webm", ".mov")
+            elif suffix in (
+                ".mp4",
+                ".mkv",
+                ".webm",
+                ".mov",
             ):
+
                 await update.effective_message.reply_video(
                     video=file
                 )
 
             else:
+
                 await update.effective_message.reply_document(
                     document=file
                 )
 
     finally:
-        Path(path).unlink(missing_ok=True)
+
+        path.unlink(missing_ok=True)
+
+        # حذف مجلد المهمة إن كان فارغاً
+        if (
+            path.parent != DOWNLOAD_DIR
+            and path.parent.name.startswith("job_")
+        ):
+
+            try:
+                path.parent.rmdir()
+            except OSError:
+                pass
 
 
 # --------------------------------------------------
 # Button handler
 # --------------------------------------------------
 
-async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def button_handler(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
 
     query = update.callback_query
 
@@ -519,39 +694,50 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     url = context.user_data.get("url")
 
     if not url:
+
         await query.message.reply_text(
             "انتهت صلاحية الرابط. أرسله مرة أخرى."
         )
+
         return
 
     choice = query.data
 
-    await query.message.reply_text("بدأت عملية التنزيل...")
+    await query.message.reply_text(
+        "بدأت عملية التنزيل..."
+    )
 
     try:
 
         if choice in ("audio", "video"):
 
-            media_type = choice
-
             file_path = await asyncio.to_thread(
                 download_media,
                 url,
-                media_type,
+                choice,
             )
 
-            await send_file(update, file_path)
+            await send_file(
+                update,
+                file_path
+            )
 
         elif choice == "page":
 
-            images, pdfs = await extract_media_from_page(url)
+            images, pdfs = await extract_media_from_page(
+                url
+            )
 
-            results = list(dict.fromkeys(images + pdfs))
+            results = list(
+                dict.fromkeys(images + pdfs)
+            )
 
             if not results:
+
                 await query.message.reply_text(
                     "لم يتم العثور على صور أو ملفات PDF."
                 )
+
                 return
 
             await query.message.reply_text(
@@ -561,19 +747,34 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for media_url in results[:10]:
 
                 try:
+
                     path = await asyncio.to_thread(
                         download_direct,
                         media_url
                     )
 
-                    await send_file(update, path)
+                    await send_file(
+                        update,
+                        path
+                    )
 
-                except Exception:
+                except Exception as error:
+
+                    print(
+                        "Page media error:",
+                        repr(error)
+                    )
+
                     continue
 
     except Exception as error:
 
-        print("DOWNLOAD ERROR:", repr(error))
+        print(
+            "DOWNLOAD ERROR:",
+            repr(error)
+        )
+
+        traceback.print_exc()
 
         await query.message.reply_text(
             f"حدث خطأ أثناء التنزيل:\n{str(error)[:700]}"
@@ -581,49 +782,100 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # --------------------------------------------------
-# Main
+# Main / Webhook
 # --------------------------------------------------
 
-
-# --- التشغيل ---
 def main():
-    # إنشاء التطبيق
-    app = Application.builder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-    app.add_handler(CallbackQueryHandler(button_handler))
-    
-    # تشغيل كـ Webhook
-    RENDER_EXTERNAL_URL = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
-    
-    if RENDER_EXTERNAL_URL:
-        # تنظيف الرابط من أي أحرف غير مرغوب فيها
-        if RENDER_EXTERNAL_URL.startswith("https://"):
-            RENDER_EXTERNAL_URL = RENDER_EXTERNAL_URL[8:]
-        if RENDER_EXTERNAL_URL.startswith("http://"):
-            RENDER_EXTERNAL_URL = RENDER_EXTERNAL_URL[7:]
-        if RENDER_EXTERNAL_URL.endswith("/"):
-            RENDER_EXTERNAL_URL = RENDER_EXTERNAL_URL[:-1]
-            
-        webhook_url = f"https://{RENDER_EXTERNAL_URL}/{BOT_TOKEN}"
-        print(f"🔍 Final Webhook URL: {webhook_url}")
-        
-        # تحقق من صحة الرابط
-        if " " in webhook_url:
-            print("❌ ERROR: Webhook URL contains spaces!")
-            return
-            
-        app.run_webhook(
-            listen="0.0.0.0",
-            port=int(os.environ.get("PORT", 8000)),
-            url_path=BOT_TOKEN,
-            webhook_url=webhook_url
+
+    if not BOT_TOKEN:
+        raise RuntimeError(
+            "لم يتم العثور على BOT_TOKEN في متغيرات البيئة"
         )
-    else :       
-         print("Bot is running...")
-         print("✅ البوت جاهز ويدعم صفحات")
-         app.run_polling()
-        
+
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .build()
+    )
+
+    app.add_handler(
+        CommandHandler("start", start)
+    )
+
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            handle_message
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(button_handler)
+    )
+
+    # Render Webhook
+    if RENDER_EXTERNAL_URL:
+
+        if not WEBHOOK_SECRET:
+
+            raise RuntimeError(
+                "يجب إضافة WEBHOOK_SECRET في Render Environment"
+            )
+
+        if not RENDER_EXTERNAL_URL.startswith("https://"):
+
+            raise RuntimeError(
+                "RENDER_EXTERNAL_URL يجب أن يبدأ بـ https://"
+            )
+
+        if not re.fullmatch(
+            r"[A-Za-z0-9_-]{1,256}",
+            WEBHOOK_SECRET
+        ):
+
+            raise RuntimeError(
+                "WEBHOOK_SECRET يحتوي على أحرف غير مسموحة"
+            )
+
+        if not re.fullmatch(
+            r"[A-Za-z0-9_-]{1,256}",
+            WEBHOOK_PATH
+        ):
+
+            raise RuntimeError(
+                "WEBHOOK_PATH غير صالح"
+            )
+
+        webhook_url = (
+            RENDER_EXTERNAL_URL.rstrip("/")
+            + "/"
+            + WEBHOOK_PATH
+        )
+
+        print("Starting Telegram Webhook...")
+        print("Webhook host:", urlparse(webhook_url).netloc)
+        print("Listening port:", PORT)
+
+        app.run_webhook(
+
+            listen="0.0.0.0",
+
+            port=PORT,
+
+            url_path=WEBHOOK_PATH,
+
+            webhook_url=webhook_url,
+
+            secret_token=WEBHOOK_SECRET,
+
+            drop_pending_updates=False,
+        )
+
+    else:
+
+        print("Starting Telegram Polling...")
+
+        app.run_polling()
 
 
 if __name__ == "__main__":
