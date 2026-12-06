@@ -2,3 +2,5 @@ python-telegram-bot[webhooks]==22.5
 yt-dlp
 requests
 playwright
+python-dotenv
+curl_cffi
