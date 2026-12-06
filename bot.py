@@ -585,31 +585,46 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # Main
 # --------------------------------------------------
 
+
+# --- التشغيل ---
 def main():
-
-    if not BOT_TOKEN:
-     raise RuntimeError(
-            "لم يتم العثور على BOT_TOKEN في ملف .env"
-        )
-
+    # إنشاء التطبيق
     app = Application.builder().token(BOT_TOKEN).build()
-
     app.add_handler(CommandHandler("start", start))
-
-    app.add_handler(
-        MessageHandler(
-            filters.TEXT & ~filters.COMMAND,
-            handle_message
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(CallbackQueryHandler(button_handler))
+    
+    # تشغيل كـ Webhook
+    RENDER_EXTERNAL_URL = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+    
+    if RENDER_EXTERNAL_URL:
+        # تنظيف الرابط من أي أحرف غير مرغوب فيها
+        if RENDER_EXTERNAL_URL.startswith("https://"):
+            RENDER_EXTERNAL_URL = RENDER_EXTERNAL_URL[8:]
+        if RENDER_EXTERNAL_URL.startswith("http://"):
+            RENDER_EXTERNAL_URL = RENDER_EXTERNAL_URL[7:]
+        if RENDER_EXTERNAL_URL.endswith("/"):
+            RENDER_EXTERNAL_URL = RENDER_EXTERNAL_URL[:-1]
+            
+        webhook_url = f"https://{RENDER_EXTERNAL_URL}/{BOT_TOKEN}"
+        print(f"🔍 Final Webhook URL: {webhook_url}")
+        
+        # تحقق من صحة الرابط
+        if " " in webhook_url:
+            print("❌ ERROR: Webhook URL contains spaces!")
+            return
+            
+        app.run_webhook(
+            listen="0.0.0.0",
+            port=int(os.environ.get("PORT", 8000)),
+            url_path=BOT_TOKEN,
+            webhook_url=webhook_url
         )
-    )
-
-    app.add_handler(
-        CallbackQueryHandler(button_handler)
-    )
-
+   else :       
     print("Bot is running...")
     print("✅ البوت جاهز ويدعم صفحات")
     app.run_polling()
+        
 
 
 if __name__ == "__main__":
