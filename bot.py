@@ -33,7 +33,7 @@ from telegram.ext import (
 
 load_dotenv()
 
-BOT_TOKEN = "8575883932:AAFhCQN11_BUTDwZa78JBgVCNaH3awI1-q0"
+BOT_TOKEN = os.getenv("BOT_TOKEN")
 BOT_MODE = os.getenv("BOT_MODE", "polling")
 
 MAX_FILE_SIZE = 45 * 1024 * 1024
