@@ -620,10 +620,10 @@ def main():
             url_path=BOT_TOKEN,
             webhook_url=webhook_url
         )
-   else :       
-    print("Bot is running...")
-    print("✅ البوت جاهز ويدعم صفحات")
-    app.run_polling()
+    else :       
+         print("Bot is running...")
+         print("✅ البوت جاهز ويدعم صفحات")
+         app.run_polling()
         
 
 
